@@ -11,7 +11,12 @@ from fastapi.templating import Jinja2Templates
 
 from pydantic import BaseModel
 
-from backend import run_travel_agent, init_travel_agent, close_travel_agent
+from backend import (
+    run_travel_agent,
+    resume_travel_agent,
+    init_travel_agent,
+    close_travel_agent,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -46,11 +51,19 @@ class ChatRequest(BaseModel):
     thread_id: str | None = None
 
 
+class ApprovalRequest(BaseModel):
+    thread_id: str
+    approved: bool
+    feedback: str = ""
+
+
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request):
     return templates.TemplateResponse(request, "index.html")
 
 
+# Starts a plan. The graph pauses at human_approval, so the response usually has
+# requires_approval=True and the draft itinerary as `answer`.
 @app.post("/api/chat")
 async def chat(payload: ChatRequest):
     message = payload.message.strip()
@@ -60,6 +73,27 @@ async def chat(payload: ChatRequest):
 
     try:
         result = await run_travel_agent(user_input=message, thread_id=payload.thread_id)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+    return result
+
+
+# Resumes a paused plan after the user approves the draft or asks for changes
+@app.post("/api/approve")
+async def approve(payload: ApprovalRequest):
+    if not payload.approved and not payload.feedback.strip():
+        return JSONResponse(
+            status_code=400,
+            content={"error": "Please describe what you'd like changed."},
+        )
+
+    try:
+        result = await resume_travel_agent(
+            thread_id=payload.thread_id,
+            approved=payload.approved,
+            feedback=payload.feedback,
+        )
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": str(e)})
 

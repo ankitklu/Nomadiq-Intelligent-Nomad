@@ -93,12 +93,7 @@
                     <span class="pulse-dot"></span>
                     <span class="loading-title">Planning your trip…</span>
                 </div>
-                <ol class="steps">
-                    <li data-step="0"><span class="step-icon">✈️</span> Searching flights</li>
-                    <li data-step="1"><span class="step-icon">🏨</span> Finding hotels</li>
-                    <li data-step="2"><span class="step-icon">🗺️</span> Building your itinerary</li>
-                    <li data-step="3"><span class="step-icon">✨</span> Putting it all together</li>
-                </ol>
+                <ol class="steps"></ol>
             </div>
         </div>
     </template>
@@ -106,19 +101,49 @@
     <template id="resultTpl">
         <div class="msg msg-agent">
             <article class="card result-card">
+                <div class="result-status" hidden>
+                    <span class="status-badge"></span>
+                    <span class="status-agents"></span>
+                </div>
+
                 <nav class="tabs" role="tablist">
                     <button type="button" role="tab" class="tab is-active" data-tab="answer">Plan</button>
-                    <button type="button" role="tab" class="tab" data-tab="itinerary">Itinerary</button>
                     <button type="button" role="tab" class="tab" data-tab="flights">Flights</button>
                     <button type="button" role="tab" class="tab" data-tab="hotels">Hotels</button>
+                    <button type="button" role="tab" class="tab" data-tab="weather">Weather</button>
+                    <button type="button" role="tab" class="tab" data-tab="budget">Budget</button>
                 </nav>
 
                 <div class="panels">
                     <div class="panel prose is-active" data-panel="answer"></div>
-                    <div class="panel prose" data-panel="itinerary"></div>
                     <div class="panel prose" data-panel="flights"></div>
                     <div class="panel raw" data-panel="hotels"></div>
+                    <div class="panel raw" data-panel="weather"></div>
+                    <div class="panel prose" data-panel="budget"></div>
                 </div>
+
+                <section class="approval" hidden>
+                    <p class="approval-text"></p>
+
+                    <div class="approval-actions">
+                        <button type="button" class="btn-primary approve-btn">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg>
+                            Approve plan
+                        </button>
+                        <button type="button" class="btn-ghost revise-btn">Request changes</button>
+                    </div>
+
+                    <form class="revise-form" hidden>
+                        <label class="sr-only">What should change?</label>
+                        <textarea rows="2" placeholder="e.g. Swap day 3 for a beach day and keep hotels under ₹8,000/night"></textarea>
+                        <div class="approval-actions">
+                            <button type="submit" class="btn-primary">Send feedback</button>
+                            <button type="button" class="btn-ghost cancel-revise-btn">Cancel</button>
+                        </div>
+                    </form>
+
+                    <p class="approval-done" hidden></p>
+                </section>
 
                 <footer class="result-foot">
                     <span class="meta"></span>
@@ -140,7 +165,7 @@
     <template id="errorTpl">
         <div class="msg msg-agent">
             <div class="card error-card">
-                <strong>Couldn't plan that trip.</strong>
+                <strong class="error-title">Couldn't plan that trip.</strong>
                 <p class="error-text"></p>
                 <button type="button" class="btn-ghost btn-sm retry-btn">Try again</button>
             </div>

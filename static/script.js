@@ -23,9 +23,27 @@ const state = {
     busy: false,
 };
 
-// Rough timings (ms) for when each agent in the graph usually starts.
-// The backend doesn't stream progress yet, so the steps are simulated.
-const STEP_TIMINGS = [0, 2500, 4500, 8000];
+// Progress steps shown while the graph runs. The backend doesn't stream
+// progress yet, so each step starts after a rough, simulated delay (ms).
+const PLAN_STEPS = [
+    { icon: "🧭", label: "Understanding your request", at: 0 },
+    { icon: "✈️", label: "Checking flights & hotels", at: 3000 },
+    { icon: "🌤️", label: "Weather & budget check", at: 7000 },
+    { icon: "🗺️", label: "Drafting your itinerary", at: 11000 },
+];
+
+const FINALIZE_STEPS = [
+    { icon: "📝", label: "Applying your review", at: 0 },
+    { icon: "✨", label: "Polishing the final plan", at: 2500 },
+];
+
+const AGENT_LABELS = {
+    flight_agent: "Flights",
+    hotel_agent: "Hotels",
+    weather_agent: "Weather",
+    budget_agent: "Budget",
+    itinerary_agent: "Itinerary",
+};
 
 // =========================
 // Theme
@@ -121,9 +139,17 @@ function addUserMessage(text) {
     els.thread.appendChild(node);
 }
 
-function addLoading() {
+function addLoading(stepDefs = PLAN_STEPS, title = "Planning your trip…") {
     const node = cloneTpl(els.loadingTpl);
-    const steps = [...node.querySelectorAll(".steps li")];
+    $(".loading-title", node).textContent = title;
+
+    const list = $(".steps", node);
+    const steps = stepDefs.map(({ icon, label }) => {
+        const li = document.createElement("li");
+        li.innerHTML = `<span class="step-icon">${icon}</span> ${escapeHtml(label)}`;
+        list.appendChild(li);
+        return li;
+    });
 
     const setStep = (index) => {
         steps.forEach((li, i) => {
@@ -132,7 +158,7 @@ function addLoading() {
         });
     };
 
-    const timers = STEP_TIMINGS.map((ms, i) => setTimeout(() => setStep(i), ms));
+    const timers = stepDefs.map(({ at }, i) => setTimeout(() => setStep(i), at));
     els.thread.appendChild(node);
 
     return {
@@ -248,9 +274,10 @@ function addResult(data, elapsedMs, query) {
 
     const sections = {
         answer: { text: toText(data.answer), render: renderMarkdown },
-        itinerary: { text: toText(data.itinerary), render: renderMarkdown },
         flights: { text: toText(data.flight_results), render: renderMarkdown },
         hotels: { text: toText(data.hotel_results), render: renderRaw },
+        weather: { text: toText(data.weather_results), render: renderRaw },
+        budget: { text: toText(data.budget_results), render: renderMarkdown },
     };
 
     Object.entries(sections).forEach(([key, { text, render }]) => {
@@ -275,7 +302,28 @@ function addResult(data, elapsedMs, query) {
     });
 
     const seconds = (elapsedMs / 1000).toFixed(1);
-    $(".meta", node).textContent = `${data.llm_calls || 4} agent steps · ${seconds}s`;
+    $(".meta", node).textContent = `${data.llm_calls || 0} LLM calls · ${seconds}s`;
+
+    // Draft vs final badge, plus which specialists the supervisor picked
+    const statusBar = $(".result-status", node);
+    const badge = $(".status-badge", node);
+    const agents = (data.selected_agents || []).map((a) => AGENT_LABELS[a] || a);
+
+    statusBar.hidden = false;
+    if (data.requires_approval) {
+        badge.textContent = "Draft · needs your review";
+        badge.classList.add("is-draft");
+    } else {
+        badge.textContent = data.approved === false ? "Revised plan" : "Final plan";
+        badge.classList.add("is-final");
+    }
+    if (agents.length) {
+        $(".status-agents", node).textContent = `Agents: ${agents.join(" · ")}`;
+    }
+
+    if (data.requires_approval) {
+        setupApproval(node, data, query);
+    }
 
     const copyBtn = $(".copy-btn", node);
     copyBtn.addEventListener("click", async () => {
@@ -309,16 +357,82 @@ function addResult(data, elapsedMs, query) {
     els.thread.appendChild(node);
 }
 
-function addError(message, retryText) {
+// Human-in-the-loop: the graph paused at human_approval, so let the user
+// approve the draft or send feedback, then resume the same thread.
+function setupApproval(node, data, query) {
+    const box = $(".approval", node);
+    const approveBtn = $(".approve-btn", box);
+    const reviseBtn = $(".revise-btn", box);
+    const form = $(".revise-form", box);
+    const feedback = $("textarea", form);
+    const done = $(".approval-done", box);
+
+    $(".approval-text", box).textContent =
+        data.approval_request || "Review this draft. Approve it, or tell me what to change.";
+    box.hidden = false;
+
+    const lock = (message) => {
+        box.querySelectorAll("button, textarea").forEach((el) => (el.disabled = true));
+        $(".approval-actions", box).hidden = true;
+        form.hidden = true;
+        done.textContent = message;
+        done.hidden = false;
+    };
+
+    const unlock = () => {
+        box.querySelectorAll("button, textarea").forEach((el) => (el.disabled = false));
+        $(".approval-actions", box).hidden = false;
+        done.hidden = true;
+    };
+
+    approveBtn.addEventListener("click", async () => {
+        lock("✓ Approved. Building your final plan…");
+        const ok = await review(data.thread_id, true, "", query);
+        ok ? (done.textContent = "✓ Approved") : unlock();
+    });
+
+    reviseBtn.addEventListener("click", () => {
+        form.hidden = false;
+        $(".approval-actions", box).hidden = true;
+        feedback.focus();
+    });
+
+    $(".cancel-revise-btn", form).addEventListener("click", () => {
+        form.hidden = true;
+        $(".approval-actions", box).hidden = false;
+    });
+
+    form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const text = feedback.value.trim();
+        if (!text) return feedback.focus();
+
+        lock(`✎ Changes requested: “${text}”`);
+        const ok = await review(data.thread_id, false, text, query);
+        if (!ok) {
+            unlock();
+            form.hidden = false;
+            $(".approval-actions", box).hidden = true;
+        }
+    });
+}
+
+function addError(message, retryText, title) {
     const node = cloneTpl(els.errorTpl);
     $(".error-text", node).textContent = message;
+    if (title) $(".error-title", node).textContent = title;
 
-    $(".retry-btn", node).addEventListener("click", () => {
-        node.remove();
-        // Drop the original user bubble too; send() adds it back
-        els.thread.lastElementChild?.remove();
-        send(retryText);
-    });
+    const retryBtn = $(".retry-btn", node);
+    if (retryText) {
+        retryBtn.addEventListener("click", () => {
+            node.remove();
+            // Drop the original user bubble too; send() adds it back
+            els.thread.lastElementChild?.remove();
+            send(retryText);
+        });
+    } else {
+        retryBtn.remove();
+    }
 
     els.thread.appendChild(node);
 }
@@ -337,6 +451,47 @@ function updateSendState() {
     els.sendBtn.disabled = state.busy || !els.prompt.value.trim();
 }
 
+async function postJson(url, body) {
+    const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+    });
+
+    const data = await res.json().catch(() => ({}));
+
+    if (!res.ok) {
+        throw new Error(data.error || `Server responded with ${res.status}`);
+    }
+
+    return data;
+}
+
+// Resumes a paused plan; returns true on success so the approval box can lock
+async function review(threadId, approved, feedback, query) {
+    if (state.busy) return false;
+
+    const loading = addLoading(FINALIZE_STEPS, approved ? "Finalising your plan…" : "Revising your plan…");
+    scrollToBottom();
+    setBusy(true);
+
+    const started = performance.now();
+
+    try {
+        const data = await postJson("/api/approve", { thread_id: threadId, approved, feedback });
+        loading.remove();
+        addResult(data, performance.now() - started, query);
+        return true;
+    } catch (err) {
+        loading.remove();
+        addError(err.message || "Something went wrong. Please try again.");
+        return false;
+    } finally {
+        setBusy(false);
+        scrollToBottom();
+    }
+}
+
 async function send(text) {
     const message = text.trim();
     if (!message || state.busy) return;
@@ -350,21 +505,16 @@ async function send(text) {
     const started = performance.now();
 
     try {
-        const res = await fetch("/api/chat", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ message, thread_id: state.threadId }),
-        });
-
-        const data = await res.json().catch(() => ({}));
-
-        if (!res.ok) {
-            throw new Error(data.error || `Server responded with ${res.status}`);
-        }
+        const data = await postJson("/api/chat", { message, thread_id: state.threadId });
 
         state.threadId = data.thread_id;
         loading.remove();
-        addResult(data, performance.now() - started, message);
+
+        if (data.guardrail_allowed === false) {
+            addError(toText(data.answer) || data.guardrail_reason, null, "I can only help with travel plans.");
+        } else {
+            addResult(data, performance.now() - started, message);
+        }
     } catch (err) {
         loading.remove();
         addError(err.message || "Something went wrong. Please try again.", message);

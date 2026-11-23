@@ -12,7 +12,7 @@ import json
 import operator
 import uuid
 
-from langraph.types import Command, interrupt
+from langgraph.types import Command, interrupt
 
 from mcp_client import tavily_mcp_search, aviation_mcp_call, extract_destination, forecast_mcp_search, weather_mcp_search
 
@@ -64,6 +64,10 @@ llm = ChatGroq(
     api_key=GROQ_API_KEY,
     model="openai/gpt-oss-20b",
     temperature=0.7,
+    # Groq's free tier allows 8k tokens/minute and the supervisor pipeline makes
+    # ~7 calls per plan, so 429s are common. The Groq client backs off and
+    # honours retry-after between attempts; the default of 2 retries isn't enough.
+    max_retries=6,
 )
 
 # ==========================
@@ -80,6 +84,7 @@ class TravelState(TypedDict):
     # llm_calls: int
 
     messages: Annotated[list[AnyMessage], operator.add]
+    user_query: str
 
     #supervisor + guardrail state
     guardrail_allowed: bool
@@ -97,7 +102,7 @@ class TravelState(TypedDict):
     # New Budget + HITL state
     budget_results : str
     approval_request: str
-    approved: str
+    approved: bool
     human_feedback: str
     final_response: str
 
@@ -132,13 +137,14 @@ KNOWN_AGENTS = {
     "itinerary_agent"
 }
 
-AGENT_ORDER = {
+# A list, not a set: routing relies on this order and calls .index() on it
+AGENT_ORDER = [
     "flight_agent",
     "hotel_agent",
     "weather_agent",
     "budget_agent",
     "itinerary_agent"
-}
+]
 
 def _llm_text(system_prompt: str, user_prompt:str) -> str:
     response = llm.invoke(
@@ -214,7 +220,7 @@ user request:
         guardrail_reason = str(guardrail_result.get("reason","")).strip()
         llm_calls+=1
 
-    except Exception as ext:
+    except Exception as exc:
         print(f"Guardrail fallback used: {exc}")
         allowed = True
         guardrail_reason = "Guardrail validation fallback allowed the request."
@@ -372,16 +378,19 @@ def flight_agent(state: TravelState):
     query = state["user_query"]
 
     try:
-        airports = asyncio.run(aviation_mcp_call("list_airports"))
-        airlines = asyncio.run(aviation_mcp_call("list_airlines"))
+        # The free AviationStack plan blocks the MCP reference endpoints
+        # (list_airports / list_airlines), so use the live /flights endpoint instead.
+        # Sync nodes run in a worker thread under ainvoke, so asyncio.run is safe here.
+        route = llm.invoke(FLIGHT_ROUTE_PROMPT.format(query=query))
+        route_query = route.content.strip().splitlines()[0]
 
-        print("\nAIRPORTS:", airports)
-        print("\nAIRLINES:", airlines)
+        print("\nFLIGHT ROUTE:", route_query)
+
+        live_flights = asyncio.run(search_flights(route_query, limit=5))
 
         prompt = FLIGHT_AGENT_PROMPT.format(
             query=query,
-            airport_data=str(airports)[:3000],
-            airline_data=str(airlines)[:3000],
+            live_flights=live_flights[:4000],
         )
 
         response = llm.invoke(
@@ -683,117 +692,6 @@ Important:
         "llm_calls": state.get("llm_calls", 0) + 1,
     }
 
-# ==========================
-# Build a graph
-# =========================
-
-graph = StateGraph(TravelState)
-
-graph.add_node("flight_agent", flight_agent)
-graph.add_node("hotel_agent", hotel_agent)
-graph.add_node("weather_agent", weather_agent)
-graph.add_node("itinerary_agent", itinerary_agent)
-graph.add_node("final_agent", final_agent)
-
-graph.add_edge(START, "flight_agent")
-graph.add_edge("flight_agent", "hotel_agent")
-graph.add_edge("hotel_agent", "weather_agent")
-graph.add_edge("weather_agent", "itinerary_agent")
-graph.add_edge("itinerary_agent", "final_agent")
-graph.add_edge("final_agent", END)
-
-# ==========================
-# Checkpointer / compiled graph
-# =========================
-
-DATABASE_URL = get_database_url()
-
-# The async pool and checkpointer must be created inside a running event loop,
-# so they are set up by init_travel_agent() (called from the FastAPI lifespan)
-# rather than at import time.
-_pool: AsyncConnectionPool | None = None
-travel_graph = None
-_init_lock = asyncio.Lock()
-
-
-async def init_travel_agent():
-    global _pool, travel_graph
-
-    async with _init_lock:
-        if travel_graph is not None:
-            return
-
-        _pool = AsyncConnectionPool(
-            conninfo=DATABASE_URL,
-            max_size=10,
-            kwargs={
-                "autocommit": True,
-                "row_factory": dict_row,
-                "prepare_threshold": 0,
-            },
-            open=False,
-        )
-        await _pool.open()
-
-        checkpointer = AsyncPostgresSaver(_pool)
-        await checkpointer.setup()
-
-        travel_graph = graph.compile(checkpointer=checkpointer)
-
-
-async def close_travel_agent():
-    global _pool, travel_graph
-
-    if _pool is not None:
-        await _pool.close()
-
-    _pool = None
-    travel_graph = None
-
-
-async def run_travel_agent(user_input: str, thread_id: str | None = None):
-
-    if travel_graph is None:
-        await init_travel_agent()
-
-    if not thread_id:
-        thread_id = f"user_{uuid.uuid4().hex}"
-
-    config = {
-        "configurable":{
-            "thread_id": thread_id
-        }
-    }
-
-
-    result = await travel_graph.ainvoke(
-        {
-            "messages":[
-                HumanMessage(content=user_input)
-            ],
-            "user_query": user_input,
-            "flight_results": "",
-            "hotel_results": "",
-            "weather_results":"",
-            "itinerary": "",
-            "llm_calls": 0
-        },
-        config = config
-    )
-
-    final_answer = result["messages"][-1].content
-
-    return {
-        "thread_id": thread_id,
-        "answer": final_answer,
-        "flight_results": result.get("flight_results", ""),
-        "hotel_results": result.get("hotel_results", ""),
-        "weather_results": result.get("weather_results",""),
-        "itinerary": result.get("itinerary", ""),
-        "llm_calls": result.get("llm_calls", 0)
-    }
-
-
 # =========================
 # Dynamic Supervisor Routing
 # =========================
@@ -874,15 +772,49 @@ graph.add_edge("guardrail_blocked", END)
 # PostgreSQL Checkpointer - original persistence kept
 # =========================
 DATABASE_URL = get_database_url()
-_conn = psycopg.connect(
-    DATABASE_URL,
-    autocommit=True,
-    row_factory=dict_row,
-)
-checkpointer = PostgresSaver(_conn)
-checkpointer.setup()
 
-travel_graph = graph.compile(checkpointer=checkpointer)
+# The async pool and checkpointer must be created inside a running event loop,
+# so they are set up by init_travel_agent() (called from the FastAPI lifespan)
+# rather than at import time. Async is required because hotel_agent and
+# weather_agent are async nodes, which only run under ainvoke().
+_pool: AsyncConnectionPool | None = None
+travel_graph = None
+_init_lock = asyncio.Lock()
+
+
+async def init_travel_agent():
+    global _pool, travel_graph
+
+    async with _init_lock:
+        if travel_graph is not None:
+            return
+
+        _pool = AsyncConnectionPool(
+            conninfo=DATABASE_URL,
+            max_size=10,
+            kwargs={
+                "autocommit": True,
+                "row_factory": dict_row,
+                "prepare_threshold": 0,
+            },
+            open=False,
+        )
+        await _pool.open()
+
+        checkpointer = AsyncPostgresSaver(_pool)
+        await checkpointer.setup()
+
+        travel_graph = graph.compile(checkpointer=checkpointer)
+
+
+async def close_travel_agent():
+    global _pool, travel_graph
+
+    if _pool is not None:
+        await _pool.close()
+
+    _pool = None
+    travel_graph = None
 
 
 # =========================
@@ -941,14 +873,17 @@ def _serialize_result(
     }
 
 
-def run_travel_agent(user_input: str, thread_id: str | None = None):
+async def run_travel_agent(user_input: str, thread_id: str | None = None):
     """Start a new travel-planning run and pause at human approval."""
+    if travel_graph is None:
+        await init_travel_agent()
+
     if not thread_id:
         thread_id = f"user_{uuid.uuid4().hex}"
 
     config = {"configurable": {"thread_id": thread_id}}
 
-    result = travel_graph.invoke(
+    result = await travel_graph.ainvoke(
         {
             "messages": [HumanMessage(content=user_input)],
             "user_query": user_input,
@@ -974,7 +909,7 @@ def run_travel_agent(user_input: str, thread_id: str | None = None):
     return _serialize_result(result, thread_id)
 
 
-def resume_travel_agent(
+async def resume_travel_agent(
     thread_id: str,
     approved: bool,
     feedback: str = "",
@@ -983,8 +918,11 @@ def resume_travel_agent(
     if not thread_id:
         raise ValueError("thread_id is required to resume a travel plan.")
 
+    if travel_graph is None:
+        await init_travel_agent()
+
     config = {"configurable": {"thread_id": thread_id}}
-    result = travel_graph.invoke(
+    result = await travel_graph.ainvoke(
         Command(
             resume={
                 "approved": approved,
